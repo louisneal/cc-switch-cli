@@ -150,17 +150,10 @@ impl StreamCheckService {
                     return Ok(url.trim_end_matches('/').to_string());
                 }
                 if let Some(config_text) = config.and_then(|value| value.as_str()) {
-                    if let Some(start) = config_text.find("base_url = \"") {
-                        let rest = &config_text[start + 12..];
-                        if let Some(end) = rest.find('"') {
-                            return Ok(rest[..end].trim_end_matches('/').to_string());
-                        }
-                    }
-                    if let Some(start) = config_text.find("base_url = '") {
-                        let rest = &config_text[start + 12..];
-                        if let Some(end) = rest.find('\'') {
-                            return Ok(rest[..end].trim_end_matches('/').to_string());
-                        }
+                    if let Some(url) =
+                        crate::codex_config::extract_codex_active_base_url(config_text)
+                    {
+                        return Ok(url.trim_end_matches('/').to_string());
                     }
                 }
 

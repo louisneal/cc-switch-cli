@@ -1597,9 +1597,22 @@ impl ProxyService {
             provider,
             &mut provider_snapshot,
         )?;
+        // The captured live backup carries the provider routing that was active
+        // when takeover was enabled. The add-only merge below would otherwise
+        // bake that routing into EVERY provider's failover snapshot (e.g. leaving
+        // volcengine's model_provider inside the official provider's snapshot).
+        // Strip provider-owned routing from the backup so each snapshot only
+        // inherits user customizations; the per-provider snapshot re-adds its own
+        // routing.
+        let base_live = if matches!(app_type, AppType::Codex) {
+            crate::codex_config::strip_codex_routing_in_settings(original_live)
+                .map_err(|e| format!("strip codex routing from live backup failed: {e}"))?
+        } else {
+            original_live.clone()
+        };
         Self::merge_live_backup_snapshot(
             app_type,
-            Some(original_live),
+            Some(&base_live),
             None,
             provider_snapshot,
             live_merge::ConflictPolicy::PreferIncoming.into(),

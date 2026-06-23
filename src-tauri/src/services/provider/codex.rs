@@ -37,6 +37,8 @@ impl ProviderService {
         };
         crate::codex_config::validate_config_toml(&cfg_text)?;
         let cfg_text_for_storage = Self::strip_codex_mcp_servers_from_snapshot_config(&cfg_text)?;
+        let cfg_text_for_storage =
+            crate::codex_config::strip_foreign_codex_model_providers(&cfg_text_for_storage)?;
 
         let auth_path = codex_home.join("auth.json");
         let auth = if auth_path.exists() {
@@ -48,11 +50,31 @@ impl ProviderService {
         let mut raw_settings = serde_json::Map::new();
         raw_settings.insert("auth".to_string(), auth);
         raw_settings.insert("config".to_string(), Value::String(cfg_text_for_storage));
+        let mut settings_to_store = Value::Object(raw_settings);
+
+        // Preserve the per-provider model catalog / bearer token that are not
+        // part of config.toml, otherwise capturing a live snapshot would wipe
+        // the provider's model list.
+        let restore_provider_token =
+            crate::codex_config::should_restore_codex_provider_token_for_backfill(
+                Self::codex_live_write_category(&provider),
+                &provider.settings_config,
+            );
+        if let Err(err) = crate::codex_config::restore_codex_settings_for_backfill(
+            &mut settings_to_store,
+            &provider.settings_config,
+            restore_provider_token,
+        ) {
+            log::warn!(
+                "Failed to restore Codex settings while capturing snapshot for '{}': {err}",
+                provider_id
+            );
+        }
 
         let settings_to_store = Self::normalize_settings_config_for_storage(
             &AppType::Codex,
             &provider,
-            Value::Object(raw_settings),
+            settings_to_store,
             common_snippet.as_deref(),
         )?;
 
@@ -384,29 +406,48 @@ impl ProviderService {
         };
 
         let mut snapshot_provider = current_provider.clone();
+
+        let mut raw_settings = serde_json::Map::new();
+        if let Some(auth) = auth.clone() {
+            raw_settings.insert("auth".to_string(), auth);
+        }
         if config_path.exists() {
             let text =
                 std::fs::read_to_string(&config_path).map_err(|e| AppError::io(&config_path, e))?;
             Self::maybe_update_codex_common_config_snippet(config, &text)?;
-
-            let mut raw_settings = serde_json::Map::new();
-            if let Some(auth) = auth.clone() {
-                raw_settings.insert("auth".to_string(), auth);
-            }
+            let text = crate::codex_config::strip_foreign_codex_model_providers(&text)?;
             raw_settings.insert("config".to_string(), Value::String(text));
-            snapshot_provider.settings_config = Value::Object(raw_settings);
+        }
+        let mut settings_for_storage = Value::Object(raw_settings);
+
+        // The live config.toml does not carry the per-provider model catalog,
+        // so restore it (and any provider bearer token) from the existing
+        // snapshot. Without this, switching away from a provider wipes its
+        // model list, leaving the wrong catalog the next time it is switched to.
+        let restore_provider_token =
+            crate::codex_config::should_restore_codex_provider_token_for_backfill(
+                Self::codex_live_write_category(&current_provider),
+                &current_provider.settings_config,
+            );
+        if let Err(err) = crate::codex_config::restore_codex_settings_for_backfill(
+            &mut settings_for_storage,
+            &current_provider.settings_config,
+            restore_provider_token,
+        ) {
+            log::warn!(
+                "Failed to restore Codex settings while backfilling '{}': {err}",
+                current_id
+            );
+        }
+
+        snapshot_provider.settings_config = settings_for_storage;
+        if config_path.exists() {
             snapshot_provider = Self::migrate_provider_snapshot_for_storage(
                 &AppType::Codex,
                 &snapshot_provider,
                 config.common_config_snippets.codex.as_deref(),
             )?;
-        } else {
-            let mut raw_settings = serde_json::Map::new();
-            if let Some(auth) = auth.clone() {
-                raw_settings.insert("auth".to_string(), auth);
-            }
-            snapshot_provider.settings_config = Value::Object(raw_settings);
-        };
+        }
         if let Some(manager) = config.get_manager_mut(&AppType::Codex) {
             if let Some(current) = manager.providers.get_mut(current_id) {
                 *current = snapshot_provider;
@@ -551,6 +592,13 @@ impl ProviderService {
                 .unwrap_or_default()
                 .to_string()
         };
+        // Strip provider-owned routing from the local live config so the incoming
+        // provider fully owns routing after the (add-only) merge. Without this,
+        // switching to a provider that lacks these fields (e.g. OpenAI-official)
+        // would leave the previous provider's model_provider / [model_providers]
+        // lingering, so Codex would keep routing to the old provider.
+        let local_config =
+            crate::codex_config::strip_codex_provider_routing_for_switch(&local_config)?;
         let merged_config = live_merge::merge_toml_live(
             &AppType::Codex,
             "config.toml",

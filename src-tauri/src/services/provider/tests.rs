@@ -740,6 +740,129 @@ fn codex_switch_preserves_base_url_and_wire_api_across_multiple_switches() {
 
 #[test]
 #[serial]
+fn codex_switch_preserves_per_provider_model_catalog_and_avoids_section_contamination() {
+    let temp_home = TempDir::new().expect("create temp home");
+    let _env = EnvGuard::isolated(temp_home.path());
+    let codex_dir = crate::codex_config::get_codex_config_dir();
+    std::fs::create_dir_all(&codex_dir).expect("create ~/.codex (initialized)");
+
+    // Catalog generation requires the bundled gpt-5.5 template in models_cache.json.
+    let template = json!({
+        "slug": "gpt-5.5",
+        "display_name": "GPT-5.5",
+        "description": "Frontier model",
+        "base_instructions": "gpt-5.5 base instructions",
+        "model_messages": { "instructions_template": "gpt-5.5 instructions template" },
+    });
+    crate::config::write_json_file(
+        &codex_dir.join("models_cache.json"),
+        &json!({ "models": [template] }),
+    )
+    .expect("seed models_cache.json");
+
+    let p1_cfg = "model_provider = \"providerone\"\nmodel = \"gpt-4o\"\n\n[model_providers.providerone]\nbase_url = \"https://api.one.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n";
+    let p2_cfg = "model_provider = \"providertwo\"\nmodel = \"gpt-4o\"\n\n[model_providers.providertwo]\nbase_url = \"https://api.two.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n";
+
+    let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Codex);
+    {
+        let manager = config
+            .get_manager_mut(&AppType::Codex)
+            .expect("codex manager");
+        manager.current = "p1".to_string();
+        manager.providers.insert(
+            "p1".to_string(),
+            Provider::with_id(
+                "p1".to_string(),
+                "Provider One".to_string(),
+                json!({
+                    "auth": { "OPENAI_API_KEY": "sk-one" },
+                    "config": p1_cfg,
+                    "modelCatalog": { "models": [
+                        { "model": "gpt-4o", "displayName": "GPT-4o", "contextWindow": 128000 },
+                        { "model": "gpt-4o-mini", "displayName": "GPT-4o mini", "contextWindow": 128000 },
+                    ] },
+                }),
+                None,
+            ),
+        );
+        manager.providers.insert(
+            "p2".to_string(),
+            Provider::with_id(
+                "p2".to_string(),
+                "Provider Two".to_string(),
+                json!({
+                    "auth": { "OPENAI_API_KEY": "sk-two" },
+                    "config": p2_cfg,
+                    "modelCatalog": { "models": [
+                        { "model": "claude-x", "displayName": "Claude X", "contextWindow": 200000 },
+                    ] },
+                }),
+                None,
+            ),
+        );
+    }
+
+    let state = state_from_config(config);
+
+    // p1 -> p2 -> p1 -> p2: round-trip switching.
+    ProviderService::switch(&state, AppType::Codex, "p1").expect("seed p1 live");
+    ProviderService::switch_with_resolution(
+        &state,
+        AppType::Codex,
+        "p2",
+        prefer_incoming_conflicts(),
+    )
+    .expect("switch to p2");
+    ProviderService::switch_with_resolution(
+        &state,
+        AppType::Codex,
+        "p1",
+        prefer_incoming_conflicts(),
+    )
+    .expect("switch back to p1");
+    ProviderService::switch_with_resolution(
+        &state,
+        AppType::Codex,
+        "p2",
+        prefer_incoming_conflicts(),
+    )
+    .expect("switch to p2 again");
+
+    let guard = state.config.read().expect("read config");
+    let manager = guard.get_manager(&AppType::Codex).expect("codex manager");
+
+    // p1 keeps its 2-model catalog; p2 keeps its 1-model catalog. Regression:
+    // switching away used to wipe the outgoing provider's stored modelCatalog
+    // because backfill rebuilt settings from config.toml (which has no catalog).
+    let cases: [(&str, usize, &str); 2] = [("p1", 2, "providertwo"), ("p2", 1, "providerone")];
+    for (id, expected_model_count, other_section) in cases {
+        let provider = manager.providers.get(id).expect("provider exists");
+        let models = provider
+            .settings_config
+            .get("modelCatalog")
+            .and_then(|c| c.get("models"))
+            .and_then(Value::as_array)
+            .expect("modelCatalog models present");
+        assert_eq!(
+            models.len(),
+            expected_model_count,
+            "{id} modelCatalog should be preserved across switches"
+        );
+        let cfg = provider
+            .settings_config
+            .get("config")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !cfg.contains(&format!("[model_providers.{other_section}]")),
+            "{id} snapshot must not be contaminated with the {other_section} section"
+        );
+    }
+}
+
+#[test]
+#[serial]
 fn codex_switch_backfills_effective_current_and_preserves_runtime_projects() {
     let temp_home = TempDir::new().expect("create temp home");
     let _env = TestEnvGuard::isolated(temp_home.path());

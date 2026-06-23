@@ -204,6 +204,58 @@ pub fn strip_codex_provider_config_text(config_toml: &str) -> Result<String, App
     Ok(cleaned.trim().to_string())
 }
 
+/// Remove provider-owned routing/credential fields from a live `config.toml`
+/// before merging the incoming provider during a switch.
+///
+/// `merge_toml_live` is a union (add-only) merge: keys that exist in the local
+/// live config but are absent from the incoming provider are kept. That is
+/// correct for genuine user customizations (`[projects.*]`, `[features]`,
+/// `[mcp_servers.*]`, plugins, marketplaces, ...), but wrong for the fields a
+/// provider owns — most notably when switching to the OpenAI-official provider,
+/// whose config carries none of them. Without this strip, switching to official
+/// would leave the previous provider's `model_provider` / `[model_providers]` /
+/// bearer token lingering, so Codex would keep routing to the old provider.
+///
+/// After stripping, the incoming provider re-adds exactly the routing it needs
+/// (third-party providers re-add theirs; official adds none).
+pub fn strip_codex_provider_routing_for_switch(config_toml: &str) -> Result<String, AppError> {
+    let trimmed = config_toml.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let mut doc = trimmed
+        .parse::<DocumentMut>()
+        .map_err(|e| AppError::Config(format!("TOML parse error: {e}")))?;
+    let root = doc.as_table_mut();
+    for key in [
+        "model",
+        "model_provider",
+        "base_url",
+        "model_providers",
+        "experimental_bearer_token",
+        "model_catalog_json",
+    ] {
+        root.remove(key);
+    }
+    Ok(doc.to_string())
+}
+
+/// Strip provider-owned routing from the `config` field of a Codex settings
+/// JSON value (e.g. a captured live backup used to build failover snapshots).
+///
+/// See [`strip_codex_provider_routing_for_switch`] for which fields are removed.
+pub fn strip_codex_routing_in_settings(settings: &Value) -> Result<Value, AppError> {
+    let Some(cfg) = settings.get("config").and_then(Value::as_str) else {
+        return Ok(settings.clone());
+    };
+    let stripped = strip_codex_provider_routing_for_switch(cfg)?;
+    let mut out = settings.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("config".to_string(), Value::String(stripped));
+    }
+    Ok(out)
+}
+
 /// 读取并校验 `~/.codex/config.toml`，返回文本（可能为空）
 pub fn read_and_validate_codex_config_text() -> Result<String, AppError> {
     let s = read_codex_config_text()?;
@@ -225,6 +277,106 @@ pub(crate) fn is_custom_codex_model_provider_id(id: &str) -> bool {
         && !CODEX_RESERVED_MODEL_PROVIDER_IDS
             .iter()
             .any(|reserved| reserved.eq_ignore_ascii_case(id))
+}
+
+/// Resolve the `base_url` that applies to the *active* Codex provider.
+///
+/// Reads the top-level `model_provider` and returns
+/// `[model_providers.<id>].base_url`. Falls back to a top-level `base_url`.
+/// When no `model_provider` is set (the OpenAI-official / built-in case, which
+/// carries no custom endpoint), returns `None` — even if stale
+/// `[model_providers.*]` sections happen to linger in the text. This avoids
+/// reporting a foreign provider URL when a config accumulates multiple
+/// `[model_providers]` sections across switches.
+pub fn extract_codex_active_base_url(config_text: &str) -> Option<String> {
+    let trimmed = config_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let doc = trimmed.parse::<DocumentMut>().ok()?;
+
+    if let Some(url) = doc
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        return Some(url.to_string());
+    }
+
+    let active = active_codex_model_provider_id(&doc)?;
+    doc.get("model_providers")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get(active.as_str()))
+        .and_then(|p| p.as_table())
+        .and_then(|p| p.get("base_url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.to_string())
+}
+
+/// Remove `[model_providers.*]` sections that do not belong to the active
+/// provider before a live `config.toml` is persisted back into a provider
+/// snapshot. A live config accumulates provider sections across switches
+/// (union merge); without this, each provider's stored snapshot would inherit
+/// foreign sections and cross-contaminate other providers on the next switch.
+///
+/// The live `config.toml` itself is left untouched; only the stored snapshot is
+/// normalized. When an active `model_provider` is set, only its own section is
+/// retained. When no `model_provider` is set (OpenAI-official / built-in, which
+/// owns no custom provider section), every `[model_providers.*]` section is
+/// stripped so the official snapshot never absorbs foreign endpoints.
+pub fn strip_foreign_codex_model_providers(config_toml: &str) -> Result<String, AppError> {
+    let trimmed = config_toml.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let mut doc = trimmed
+        .parse::<DocumentMut>()
+        .map_err(|e| AppError::Config(format!("TOML parse error: {e}")))?;
+
+    let active = active_codex_model_provider_id(&doc);
+    let Some(table) = doc.get("model_providers").and_then(|v| v.as_table()) else {
+        return Ok(doc.to_string());
+    };
+
+    let active_str = active.as_deref();
+    // No work to do if the only section present is already the active one.
+    let needs_strip = match active_str {
+        Some(id) => table.iter().any(|(key, _)| key != id),
+        None => !table.is_empty(),
+    };
+    if !needs_strip {
+        return Ok(doc.to_string());
+    }
+
+    let remove_keys: Vec<String> = table
+        .iter()
+        .filter_map(|(key, _)| {
+            let key_string = key.to_string();
+            if active_str == Some(key_string.as_str()) {
+                None
+            } else {
+                Some(key_string)
+            }
+        })
+        .collect();
+
+    if let Some(table) = doc
+        .get_mut("model_providers")
+        .and_then(|v| v.as_table_mut())
+    {
+        for key in &remove_keys {
+            table.remove(key.as_str());
+        }
+        // Drop the now-empty `model_providers` table entirely.
+        if table.is_empty() {
+            doc.as_table_mut().remove("model_providers");
+        }
+    }
+
+    Ok(doc.to_string())
 }
 
 /// Write only Codex `config.toml` for provider switching.
@@ -2129,5 +2281,184 @@ experimental_bearer_token = "sk-live"
             !should_restore_codex_provider_token_for_backfill(Some("official"), &api_key_template),
             "official providers should never restore third-party bearer tokens"
         );
+    }
+
+    #[test]
+    fn extract_codex_active_base_url_resolves_active_provider_section() {
+        // Live-style config that accumulated two provider sections via union merge.
+        let cfg = r#"model_provider = "zhipu"
+model = "glm-5.2"
+
+[model_providers.volcengine]
+name = "volcengine"
+base_url = "https://ark.cn-beijing.volces.com/api/coding/v3"
+
+[model_providers.zhipu]
+name = "zhipu"
+base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+"#;
+        // Active provider is zhipu, even though volcengine's URL appears first.
+        assert_eq!(
+            extract_codex_active_base_url(cfg).as_deref(),
+            Some("https://open.bigmodel.cn/api/coding/paas/v4")
+        );
+
+        // Flip the active provider; the resolved URL must follow it.
+        let cfg_flipped = cfg.replace(
+            "model_provider = \"zhipu\"",
+            "model_provider = \"volcengine\"",
+        );
+        assert_eq!(
+            extract_codex_active_base_url(&cfg_flipped).as_deref(),
+            Some("https://ark.cn-beijing.volces.com/api/coding/v3")
+        );
+    }
+
+    #[test]
+    fn extract_codex_active_base_url_prefers_top_level_base_url() {
+        let cfg = "base_url = \"https://top.example/v1\"\nmodel_provider = \"x\"\n";
+        assert_eq!(
+            extract_codex_active_base_url(cfg).as_deref(),
+            Some("https://top.example/v1")
+        );
+    }
+
+    #[test]
+    fn extract_codex_active_base_url_returns_none_for_official_without_model_provider() {
+        // OpenAI-official config: no model_provider, no custom base_url -> None (N/A).
+        assert_eq!(
+            extract_codex_active_base_url("model = \"gpt-5.2-codex\"\n"),
+            None
+        );
+        // Even if a stale [model_providers.*] section lingers (contamination from
+        // a prior third-party switch), official must still resolve to None.
+        let cfg = "model = \"gpt-5.2-codex\"\n\n[model_providers.leftover]\nbase_url = \"https://leftover.example/v1\"\n";
+        assert_eq!(extract_codex_active_base_url(cfg), None);
+    }
+
+    #[test]
+    fn extract_codex_active_base_url_returns_none_for_empty() {
+        assert_eq!(extract_codex_active_base_url(""), None);
+        assert_eq!(extract_codex_active_base_url("model = \"m\"\n"), None);
+    }
+
+    #[test]
+    fn strip_foreign_codex_model_providers_keeps_only_active_section() {
+        let cfg = r#"model_provider = "zhipu"
+model = "glm-5.2"
+
+[model_providers.volcengine]
+name = "volcengine"
+base_url = "https://ark.cn-beijing.volces.com/api/coding/v3"
+
+[model_providers.zhipu]
+name = "zhipu"
+base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+"#;
+        let stripped = strip_foreign_codex_model_providers(cfg).unwrap();
+        assert!(
+            stripped.contains("[model_providers.zhipu]"),
+            "active section must be retained"
+        );
+        assert!(
+            !stripped.contains("[model_providers.volcengine]"),
+            "foreign section must be removed before storing into the provider snapshot"
+        );
+        assert_eq!(
+            extract_codex_active_base_url(&stripped).as_deref(),
+            Some("https://open.bigmodel.cn/api/coding/paas/v4")
+        );
+    }
+
+    #[test]
+    fn strip_foreign_codex_model_providers_noop_for_single_section() {
+        let cfg = "model_provider = \"only\"\n\n[model_providers.only]\nbase_url = \"https://only.example/v1\"\n";
+        let stripped = strip_foreign_codex_model_providers(cfg).unwrap();
+        assert_eq!(stripped.trim(), cfg.trim());
+    }
+
+    #[test]
+    fn strip_foreign_codex_model_providers_strips_all_for_official() {
+        // No model_provider (OpenAI-official): every custom provider section is
+        // foreign and must be dropped so the official snapshot stays clean.
+        let cfg = "model = \"gpt-5.2-codex\"\n\n[model_providers.a]\nbase_url = \"https://a/v1\"\n\n[model_providers.b]\nbase_url = \"https://b/v1\"\n";
+        let stripped = strip_foreign_codex_model_providers(cfg).unwrap();
+        assert!(!stripped.contains("[model_providers.a]"));
+        assert!(!stripped.contains("[model_providers.b]"));
+        assert!(
+            !stripped.contains("model_providers"),
+            "empty model_providers table must be removed entirely"
+        );
+    }
+
+    #[test]
+    fn strip_foreign_codex_model_providers_handles_empty_and_invalid() {
+        assert_eq!(strip_foreign_codex_model_providers("").unwrap(), "");
+        // Invalid TOML surfaces an error rather than corrupting storage.
+        assert!(strip_foreign_codex_model_providers("model_provider = ").is_err());
+    }
+
+    #[test]
+    fn strip_codex_provider_routing_for_switch_removes_routing_keeps_user_fields() {
+        let cfg = r#"model_provider = "zhipu"
+model = "glm-5.2"
+experimental_bearer_token = "sk-zhipu"
+model_catalog_json = "cc-switch-model-catalog.json"
+
+[model_providers.zhipu]
+base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+
+[features]
+js_repl = false
+
+[projects."/Users/me/work"]
+trust_level = "trusted"
+"#;
+        let stripped = strip_codex_provider_routing_for_switch(cfg).unwrap();
+        for gone in [
+            "model_provider",
+            "model =",
+            "experimental_bearer_token",
+            "model_catalog_json",
+            "[model_providers.zhipu]",
+            "base_url",
+        ] {
+            assert!(
+                !stripped.contains(gone),
+                "routing field `{gone}` should be removed: {stripped}"
+            );
+        }
+        // User customizations must survive.
+        assert!(stripped.contains("[features]"));
+        assert!(stripped.contains("js_repl = false"));
+        assert!(stripped.contains("[projects.\"/Users/me/work\"]"));
+        assert!(stripped.contains("trust_level = \"trusted\""));
+    }
+
+    #[test]
+    fn strip_codex_provider_routing_for_switch_handles_empty() {
+        assert_eq!(strip_codex_provider_routing_for_switch("").unwrap(), "");
+    }
+
+    #[test]
+    fn strip_codex_routing_in_settings_preserves_other_fields() {
+        let settings = json!({
+            "auth": { "OPENAI_API_KEY": "sk-x" },
+            "config": "model_provider = \"volcengine\"\nmodel = \"glm-5.2\"\n\n[model_providers.volcengine]\nbase_url = \"https://ark/v3\"\n\n[features]\njs_repl = false\n",
+            "modelCatalog": { "models": [{ "model": "glm-5.2", "displayName": "GLM-5.2", "contextWindow": 1000000 }] }
+        });
+        let out = strip_codex_routing_in_settings(&settings).unwrap();
+        let cfg = out.get("config").and_then(Value::as_str).unwrap();
+        assert!(!cfg.contains("model_provider"));
+        assert!(!cfg.contains("[model_providers.volcengine]"));
+        assert!(cfg.contains("[features]"));
+        // Non-config fields are preserved untouched.
+        assert_eq!(
+            out.get("auth")
+                .and_then(|a| a.get("OPENAI_API_KEY"))
+                .and_then(Value::as_str),
+            Some("sk-x")
+        );
+        assert!(out.get("modelCatalog").is_some());
     }
 }

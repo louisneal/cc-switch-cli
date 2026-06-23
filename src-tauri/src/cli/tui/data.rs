@@ -1248,16 +1248,8 @@ fn extract_api_url(settings_config: &Value, app_type: &AppType) -> Option<String
             .map(|s| s.to_string()),
         AppType::Codex => {
             if let Some(config_str) = settings_config.get("config")?.as_str() {
-                for line in config_str.lines() {
-                    let line = line.trim();
-                    if line.starts_with("base_url") {
-                        if let Some(url_part) = line.split('=').nth(1) {
-                            let url = url_part.trim().trim_matches('"').trim_matches('\'');
-                            if !url.is_empty() {
-                                return Some(url.to_string());
-                            }
-                        }
-                    }
+                if let Some(url) = crate::codex_config::extract_codex_active_base_url(config_str) {
+                    return Some(url);
                 }
             }
             None

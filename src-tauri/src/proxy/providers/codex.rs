@@ -475,17 +475,8 @@ impl ProviderAdapter for CodexAdapter {
             }
 
             if let Some(config_str) = config.as_str() {
-                if let Some(start) = config_str.find("base_url = \"") {
-                    let rest = &config_str[start + 12..];
-                    if let Some(end) = rest.find('"') {
-                        return Ok(rest[..end].trim_end_matches('/').to_string());
-                    }
-                }
-                if let Some(start) = config_str.find("base_url = '") {
-                    let rest = &config_str[start + 12..];
-                    if let Some(end) = rest.find('\'') {
-                        return Ok(rest[..end].trim_end_matches('/').to_string());
-                    }
+                if let Some(url) = crate::codex_config::extract_codex_active_base_url(config_str) {
+                    return Ok(url.trim_end_matches('/').to_string());
                 }
             }
         }
